@@ -19,7 +19,7 @@ VPC privada con endpoint S3, 3 buckets de datos/artefactos, bucket adicional par
 
 ## EMR opcional (costoso)
 
-`terraform plan -var="enable_emr=true"` y revisar antes de `terraform apply -var="enable_emr=true"`. Al habilitarlo se crea también **NAT Gateway + Elastic IP** para salida desde la subred privada. El clúster tiene terminación por inactividad de 3600 s; NAT puede seguir facturando hasta desactivar EMR y aplicar la destrucción. Para apagar: `terraform plan -var="enable_emr=false"` y luego `terraform apply -var="enable_emr=false"` (manteniendo los mismos valores de otras variables). No usar `terraform destroy` para apagar EMR, porque borraría también recursos base. Confirmar que no queden instancias/NAT/EIP y revisar costos en la consola.
+`terraform plan -var="enable_emr=true"` y revisar antes de `terraform apply -var="enable_emr=true"`. Al habilitarlo se crea también **NAT Gateway + Elastic IP** para salida desde la subred privada. El clúster tiene terminación por inactividad de 900 s; NAT puede seguir facturando hasta desactivar EMR y aplicar la destrucción. Para apagar: `terraform plan -var="enable_emr=false"` y luego `terraform apply -var="enable_emr=false"` (manteniendo los mismos valores de otras variables). No usar `terraform destroy` para apagar EMR, porque borraría también recursos base. Confirmar que no queden instancias/NAT/EIP y revisar costos en la consola.
 
 **Nota:** En EMR privado, las reglas de security groups administrados, el grupo de acceso de servicio, la conectividad a AWS y los permisos EMR v2 requieren validación en la cuenta real. El archivo es una base para revisión, no una garantía de despliegue sin ajustes. Los nodos EMR pueden generar registros del servicio aunque no se configure un grupo CloudWatch.
 
