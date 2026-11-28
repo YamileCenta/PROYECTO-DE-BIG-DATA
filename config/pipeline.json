@@ -1,0 +1,11 @@
+{
+  "region": "us-east-2",
+  "aws_profile": "default",
+  "expected_account_id": "",
+  "sis_file": "data/sis/sis_diabetes_202303.zip",
+  "sis_member": null,
+  "mimic_archive": "data/mimic/mimic_iv_3.1.zip",
+  "mimic_version": "3.1",
+  "max_emr_runtime_minutes": 120,
+  "sis_cut_date": null
+}
