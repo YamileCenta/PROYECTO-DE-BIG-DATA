@@ -12,7 +12,7 @@ VPC privada con endpoint S3, 3 buckets de datos/artefactos, bucket adicional par
 
 1. Configurar credenciales temporales mediante AWS CLI/SSO; nunca poner claves en .tf.
 2. `cp terraform.tfvars.example terraform.tfvars` y cambiar `bucket_suffix` por uno único (sin datos sensibles).
-3. `terraform init`
+3. Para validación/ejecución local sin backend remoto: `terraform init -backend=false`.
 4. `terraform fmt -recursive && terraform validate`
 5. `terraform plan -out=base.tfplan` y **revisar** la lista de recursos.
 6. `terraform apply base.tfplan` (solo tras revisión del equipo).
@@ -29,7 +29,11 @@ La autorización debe cubrir **esta cuenta, región, personas y modalidad de pro
 
 ## Componentes pendientes de datos reales
 
-Las tablas Glue y los datasets/dashboards QuickSight requieren conocer esquemas y resultados finales. `enable_quicksight` queda desactivado y reservado; aún no crea recursos QuickSight. `backend.tf` contiene un ejemplo comentado: el backend remoto debe crearse por bootstrap separado antes de activarlo. Mientras tanto el estado es local y debe protegerse; nunca subirlo a Git.
+El catálogo Glue se actualiza al finalizar el pipeline. El módulo `iac/quicksight/` crea una fuente Athena, un dataset Direct Query y un dashboard de métricas agregadas después de que exista `sis_gold.indicadores_departamento`. Requiere una suscripción QuickSight existente y un ARN de usuario/grupo. El rol QuickSight se limita a la tabla Gold de indicadores SIS y a resultados Athena; no tiene acceso al bucket MIMIC.
+
+El backend S3 se activa mediante `iac/backend.tf`. En local, usa `terraform init -backend=false`. El workflow de GitHub requiere un bucket de estado independiente creado previamente con cifrado, versionado y bloqueo de acceso público; usa claves separadas para infraestructura y QuickSight. Si ya hay recursos administrados desde un estado local, migra ese estado con `terraform init -migrate-state` desde la máquina que lo contiene antes de usar Actions; no inicialices un estado remoto vacío contra recursos existentes.
+
+El pipeline de GitHub utiliza OIDC y solo se ejecuta manualmente bajo el environment `aws-production`. No configura credenciales permanentes, no transfiere los datasets al runner y requiere consentimiento explícito para el procesamiento MIMIC, cambios Terraform y costos.
 
 ## Precauciones
 

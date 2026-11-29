@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from pipeline.config import load_config, validate_inputs
+from pipeline.config import MIMIC_TABLES, load_config, validate_inputs
 
 
 class TestConfig(unittest.TestCase):
@@ -47,6 +47,49 @@ class TestConfig(unittest.TestCase):
             result = load_config(root / 'config' / 'pipeline.json')
             with self.assertRaises(FileNotFoundError):
                 validate_inputs(result)
+
+    def test_s3_inputs_do_not_require_local_dataset_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'config').mkdir()
+            cfg = {
+                'region': 'us-east-2',
+                'sis_s3_uri': 's3://project-sis-data/bronze/afiliados.csv',
+                'mimic_s3_uris': {
+                    table: f's3://project-mimic-data/bronze/{table}.csv.gz'
+                    for table in MIMIC_TABLES
+                },
+            }
+            path = root / 'config' / 'pipeline.json'
+            path.write_text(json.dumps(cfg), encoding='utf-8')
+            loaded = load_config(path)
+            validate_inputs(loaded)
+            self.assertIsNone(loaded['sis_file'])
+            self.assertEqual(set(loaded['mimic_s3_uris']), set(MIMIC_TABLES))
+
+    def test_s3_inputs_must_be_complete_and_csv_objects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'config').mkdir()
+            base = {
+                'region': 'us-east-2',
+                'sis_s3_uri': 's3://project-sis-data/bronze/afiliados.csv',
+                'mimic_s3_uris': {
+                    table: f's3://project-mimic-data/bronze/{table}.csv.gz'
+                    for table in MIMIC_TABLES
+                },
+            }
+            path = root / 'config' / 'pipeline.json'
+            for invalid in (
+                {**base, 'sis_file': 'local.csv'},
+                {**base, 'mimic_s3_uris': {'patients': 's3://bucket/patients.csv.gz'}},
+                {**base, 'sis_s3_uri': 's3://bucket/archive.zip'},
+                {**base, 'sis_delimiter': ':'},
+            ):
+                with self.subTest(invalid=invalid):
+                    path.write_text(json.dumps(invalid), encoding='utf-8')
+                    with self.assertRaises(ValueError):
+                        load_config(path)
 
 
 if __name__ == '__main__':

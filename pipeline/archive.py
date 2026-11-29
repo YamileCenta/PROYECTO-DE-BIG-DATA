@@ -1,9 +1,9 @@
 """Inventario local seguro de archivos ZIP, sin extracción a disco."""
 import csv
-import io
 import re
 import zipfile
 from pathlib import Path
+from urllib.parse import urlparse
 from .config import MIMIC_TABLES
 
 # Tablas de MIMIC-IV hosp, no icu/ed/cxr.
@@ -79,6 +79,8 @@ def discover_sis(path, preferred_member=None):
 
 def inspect_sources(cfg):
     """Solo metadatos ZIP. No imprime filas clínicas ni datos personales."""
+    if cfg.get('sis_s3_uri'):
+        return {'sis': {'source': 's3'}, 'mimic': {table: {'source': 's3'} for table in MIMIC_TABLES}}
     result = {'sis': {}, 'mimic': {}}
     sis_path = cfg['sis_file']
     sis_member = discover_sis(sis_path, cfg.get('sis_member'))
@@ -150,6 +152,17 @@ def validate_headers(cfg):
                 columns, sep = _header_from_stream(stream)
             _validate_mimic_table(table, columns, sep)
     return {'sis_columns': cols, 'sis_delimiter': delimiter, 'mimic_tables': list(MIMIC_TABLES)}
+
+
+def validate_s3_sources(s3, cfg):
+    """Check object metadata only; dataset contents stay in S3 for EMR validation."""
+    for uri in [cfg['sis_s3_uri'], *cfg['mimic_s3_uris'].values()]:
+        parsed = urlparse(uri)
+        obj = s3.head_object(Bucket=parsed.netloc, Key=parsed.path.lstrip('/'))
+        if obj.get('ContentLength', 0) <= 0:
+            raise ValueError('Una fuente S3 está vacía')
+        if obj.get('ServerSideEncryption') != 'AES256':
+            raise ValueError('Las fuentes S3 deben tener cifrado SSE-S3 AES256 a nivel de objeto')
 
 
 def _validate_mimic_table(table, columns, sep):

@@ -95,6 +95,8 @@ if __name__ == '__main__':
             session.conf.set('spark.sql.shuffle.partitions', '2')
         else:
             config = load_config(args.config)
+            if config.get('sis_s3_uri'):
+                raise ValueError('run_local.py solo admite fuentes locales; ejecuta main.py run para las fuentes privadas S3')
         run(session, config, args.output)
     finally:
         session.stop()

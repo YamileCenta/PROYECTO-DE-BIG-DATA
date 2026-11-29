@@ -27,3 +27,5 @@ No es necesario incluir ICU ni descomprimir los CSV.GZ. Si el ZIP original ya co
 ## Comprobación
 
 Copie `config/pipeline.example.json` a `config/pipeline.json` (véase README principal). No publique ninguno de los datasets. Para reproducir sin acceso clínico, utilice `python run_local.py --demo --output resultados` con las dependencias locales instaladas. Registre privadamente el origen, versión, fecha y SHA-256 de los archivos utilizados; los hashes de los originales no se incluyen porque no se han recibido los datasets.
+
+Para GitHub Actions, no cargue los archivos al repositorio ni a artefactos. Tras el bootstrap de la infraestructura, prepare directamente en los buckets privados del proyecto las fuentes CSV/CSV.GZ (SIS en el bucket SIS, las seis tablas MIMIC en el bucket MIMIC) y configure sus URI como variables de repositorio siguiendo `config/pipeline.s3.example.json`. El runner de GitHub solo verifica metadatos de existencia/cifrado; Spark valida los esquemas y procesa los archivos dentro de EMR, sin descargar filas al runner. Configure también `SIS_DELIMITER` según el archivo SIS.

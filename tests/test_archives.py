@@ -5,7 +5,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from pipeline.archive import discover_mimic, discover_sis, validate_headers
+from pipeline.archive import discover_mimic, discover_sis, validate_headers, validate_s3_sources
 from pipeline.config import load_config, validate_inputs
 
 HEADERS = {
@@ -79,6 +79,40 @@ class TestArchiveDiscovery(unittest.TestCase):
             validate_headers(self.cfg)
         self.cfg['sis_cut_date'] = '2023-03-31'
         self.assertEqual(validate_headers(self.cfg)['sis_delimiter'], ',')
+
+    def test_s3_source_validation_reads_metadata_without_fetching_contents(self):
+        class S3Stub:
+            def head_object(self, *, Bucket, Key):
+                return {'ContentLength': 1024, 'ServerSideEncryption': 'AES256'}
+
+        cfg = {
+            'sis_s3_uri': 's3://project-sis/sis/afiliados.csv',
+            'mimic_s3_uris': {
+                table: f's3://project-mimic/mimic/{table}.csv.gz' for table in HEADERS
+            },
+        }
+        validate_s3_sources(S3Stub(), cfg)
+
+    def test_s3_sources_reject_empty_or_unencrypted_objects(self):
+        cfg = {
+            'sis_s3_uri': 's3://project-sis/sis/afiliados.csv',
+            'mimic_s3_uris': {
+                table: f's3://project-mimic/mimic/{table}.csv.gz' for table in HEADERS
+            },
+        }
+
+        class S3Stub:
+            def __init__(self, response):
+                self.response = response
+
+            def head_object(self, *, Bucket, Key):
+                return self.response
+
+        for response in ({'ContentLength': 0, 'ServerSideEncryption': 'AES256'},
+                         {'ContentLength': 1024, 'ServerSideEncryption': 'aws:kms'}):
+            with self.subTest(response=response):
+                with self.assertRaises(ValueError):
+                    validate_s3_sources(S3Stub(response), cfg)
 
 if __name__ == '__main__':
     unittest.main()

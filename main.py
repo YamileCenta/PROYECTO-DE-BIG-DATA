@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from pipeline.config import load_config, validate_inputs
-from pipeline.archive import inspect_sources, validate_headers
+from pipeline.archive import inspect_sources, validate_headers, validate_s3_sources
 
 ROOT = Path(__file__).resolve().parent
 
@@ -48,7 +48,7 @@ def local_preflight(cfg, require_files=True):
     print('Preflight local: OK')
 
 
-def aws_preflight(cfg):
+def aws_preflight(cfg, approval=confirm):
     import boto3
     profile = cfg.get('aws_profile')
     if profile:
@@ -63,15 +63,27 @@ def aws_preflight(cfg):
         raise RuntimeError('No utilices las credenciales de usuario raíz de AWS')
     if cfg.get('expected_account_id') and account != str(cfg['expected_account_id']):
         raise RuntimeError('Cuenta AWS distinta de expected_account_id; cancelado')
-    confirm('¿Confirmas que esta cuenta y este perfil pertenecen al equipo y están autorizados para el proyecto?')
+    approval('¿Confirmas que esta cuenta y este perfil pertenecen al equipo y están autorizados para el proyecto?')
     return session
 
 
 def ensure_terraform_init():
     iac = ROOT / 'iac'
-    if not (iac / '.terraform').exists():
+    state_bucket = os.environ.get('TF_STATE_BUCKET')
+    if state_bucket or not (iac / '.terraform').exists():
         print('Inicializando Terraform en:', iac)
-        subprocess.run(['terraform', 'init', '-input=false'], cwd=iac, check=True)
+        args = ['terraform', 'init', '-input=false']
+        if state_bucket:
+            args.extend([
+                '-backend-config=bucket=' + state_bucket,
+                '-backend-config=key=' + os.environ.get('TF_STATE_KEY', 'sis-mimic/terraform.tfstate'),
+                '-backend-config=region=' + os.environ.get('TF_STATE_REGION', 'us-east-2'),
+                '-backend-config=encrypt=true',
+                '-backend-config=use_lockfile=true',
+            ])
+        else:
+            args.append('-backend=false')
+        subprocess.run(args, cwd=iac, check=True)
     subprocess.run(['terraform', 'validate'], cwd=iac, check=True)
 
 
@@ -81,7 +93,8 @@ def register_glue(glue, db, sis_bucket, run_id):
     location = f's3://{sis_bucket}/gold/runs/{run_id}/indicadores_departamento/'
     columns = [{'Name': k, 'Type': v} for k, v in [
         ('DEPARTAMENTO', 'string'), ('total_registros', 'bigint'),
-        ('registros_hospitalizados', 'bigint'), ('sin_referencia_mimic', 'bigint'),
+        ('con_dato_hosp', 'bigint'), ('registros_hospitalizados', 'bigint'),
+        ('sin_dato_hosp', 'bigint'), ('sin_referencia_mimic', 'bigint'),
         ('tasa_hospitalizacion', 'double')]]
     inp = {'Name': table, 'TableType': 'EXTERNAL_TABLE',
            'Parameters': {'classification': 'parquet', 'EXTERNAL': 'TRUE'},
@@ -100,26 +113,34 @@ def register_glue(glue, db, sis_bucket, run_id):
     print('Glue actualizado:', db + '.' + table)
 
 
-def run_pipeline(cfg, acknowledged):
+def run_pipeline(cfg, acknowledged, approval=confirm):
     if not acknowledged:
         raise RuntimeError('Revisa autorización MIMIC y pasa --acknowledge-mimic-controls para permitir carga')
     from botocore.config import Config
     from pipeline.aws_ops import (terraform_apply, tf_output, upload_sources,
                                   upload_file, submit_steps, validate_bucket_protection)
-    session = aws_preflight(cfg)
+    session = aws_preflight(cfg, approval)
     ensure_terraform_init()
     iac = ROOT / 'iac'
     run_id = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     print('RUN_ID:', run_id)
     # Infraestructura persistente: no crear EMR ni NAT todavía.
-    terraform_apply(iac, emr=False, approval=confirm)
+    terraform_apply(iac, emr=False, approval=approval)
     outputs = tf_output(iac)
     buckets = outputs['s3_bucket_names']
     s3 = session.client('s3', config=Config(retries={'max_attempts': 8, 'mode': 'standard'}))
     validate_bucket_protection(s3, buckets['mimic'])
     print('IMPORTANTE: bloqueo público y cifrado no demuestran autorización ni aislamiento IAM.')
-    confirm('¿Revisaste los permisos efectivos IAM, acceso del rol EMR y condiciones de uso de MIMIC-IV?')
-    urls = upload_sources(s3, cfg, buckets)
+    approval('¿Revisaste los permisos efectivos IAM, acceso del rol EMR y condiciones de uso de MIMIC-IV?')
+    if cfg.get('sis_s3_uri'):
+        sis_bucket = cfg['sis_s3_uri'].split('/')[2]
+        mimic_buckets = {uri.split('/')[2] for uri in cfg['mimic_s3_uris'].values()}
+        if sis_bucket != buckets['sis'] or mimic_buckets != {buckets['mimic']}:
+            raise RuntimeError('Las fuentes S3 deben estar en los buckets SIS y MIMIC de esta infraestructura')
+        validate_s3_sources(s3, cfg)
+        urls = {'sis': cfg['sis_s3_uri'], 'mimic': cfg['mimic_s3_uris']}
+    else:
+        urls = upload_sources(s3, cfg, buckets)
     artifacts = buckets['artifacts']
     runtime = {
         'run_id': run_id, 'sources': urls,
@@ -141,9 +162,9 @@ def run_pipeline(cfg, acknowledged):
     result = 'FAILED'
     start = time.monotonic()
     try:
-        confirm('¿Autorizar EMR (1 nodo principal + 2 trabajadores) y NAT Gateway con cargos, sin límite monetario automático?')
+        approval('¿Autorizar EMR (1 nodo principal + 2 trabajadores) y NAT Gateway con cargos, sin límite monetario automático?')
         emr_attempted = True
-        terraform_apply(iac, emr=True, approval=confirm)
+        terraform_apply(iac, emr=True, approval=approval)
         cluster_id = tf_output(iac).get('emr_cluster_id')
         if not cluster_id:
             raise RuntimeError('Terraform no devolvió el identificador de EMR')
@@ -168,7 +189,7 @@ def run_pipeline(cfg, acknowledged):
         if emr_attempted:
             print('\nLIMPIEZA AUTOMÁTICA: plan limitado a EMR y recursos NAT temporales.')
             try:
-                terraform_apply(iac, emr=False, approval=confirm, allow_emr_destroy=True,
+                terraform_apply(iac, emr=False, approval=approval, allow_emr_destroy=True,
                                 automatic_cleanup=True)
                 print('Limpieza Terraform completada; verifica consola AWS y facturación.')
             except BaseException as exc:
@@ -185,6 +206,11 @@ def main():
     parser.add_argument('--config', default='config/pipeline.json')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--acknowledge-mimic-controls', action='store_true')
+    parser.add_argument('--non-interactive', action='store_true',
+                        help='Permite ejecución CI solo con todas las aprobaciones explícitas')
+    parser.add_argument('--approve-account', action='store_true')
+    parser.add_argument('--approve-terraform-changes', action='store_true')
+    parser.add_argument('--approve-cloud-costs', action='store_true')
     args = parser.parse_args()
     config_path = Path(args.config)
     if not config_path.is_absolute():
@@ -194,8 +220,11 @@ def main():
     if args.command == 'inspect':
         print(json.dumps(inspect_sources(cfg), ensure_ascii=False, indent=2))
         return
-    local_preflight(cfg)
+    local_preflight(cfg, require_files=not bool(cfg.get('sis_s3_uri')))
     if args.command == 'check':
+        if cfg.get('sis_s3_uri'):
+            print('CHECK OK: configuración S3 válida localmente; objetos y cabeceras no se consultaron (sin AWS).')
+            return
         print('CHECK OK: rutas y miembros ZIP identificados. AWS no fue consultado.')
         return
     if args.dry_run:
@@ -206,7 +235,13 @@ def main():
         aws_preflight(cfg)
         print('Identidad AWS comprobada; no se han creado recursos.')
         return
-    run_pipeline(cfg, args.acknowledge_mimic_controls)
+    approvals = (args.acknowledge_mimic_controls, args.approve_account,
+                 args.approve_terraform_changes, args.approve_cloud_costs)
+    if args.non_interactive and not all(approvals):
+        raise RuntimeError('CI requiere aprobar explícitamente cuenta AWS, cambios Terraform, costos y controles MIMIC')
+    approval = (lambda message: print('Aprobación registrada mediante el entorno protegido de GitHub:', message)) \
+        if args.non_interactive else confirm
+    run_pipeline(cfg, args.acknowledge_mimic_controls, approval)
 
 
 if __name__ == '__main__':
