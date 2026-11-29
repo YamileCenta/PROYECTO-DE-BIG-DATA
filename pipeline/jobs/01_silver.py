@@ -126,16 +126,27 @@ def run(spark, config):
     sources, roots = config['sources'], config['silver']
     if set(sources['mimic']) != set(KEYS):
         raise ValueError('Se requieren las seis tablas MIMIC')
-    sis = csv_strings(spark, sources['sis'], config.get('sis_delimiter', ','), uppercase=True)
-    frame, valid = clean_sis(sis, config.get('sis_cut_date'))
-    metrics = [publish(frame, valid, ['CODIGO_ANONIMIZADO', 'FECHA_CORTE'], roots['sis'], 'afiliados')]
-    for table, keys in KEYS.items():
-        frame, valid = clean_mimic(csv_strings(spark, sources['mimic'][table], ','), table)
-        metrics.append(publish(frame, valid, keys, roots['mimic'], table))
-    for domain, rows in [('sis', metrics[:1]), ('mimic', metrics[1:])]:
-        report = spark.createDataFrame(rows, ['tabla', 'entrada', 'silver', 'rechazadas', 'duplicadas'])
-        parquet(report, roots[domain] + '/_control/conteos')
-    parquet(reference_counts(spark, roots['mimic']), roots['mimic'] + '/_control/referencias')
+    metrics = []
+    do_sis = config.get('new_sis', True)
+    do_mimic = config.get('new_profiles', True)
+    if do_sis:
+        sis = csv_strings(spark, sources['sis'], config.get('sis_delimiter', ','), uppercase=True)
+        frame, valid = clean_sis(sis, config.get('sis_cut_date'))
+        if config.get('incremental'):
+            cuts = frame.filter(valid).select('FECHA_CORTE').distinct().limit(2).collect()
+            if len(cuts) != 1 or (config.get('sis_cut_date') and str(cuts[0][0]) != config['sis_cut_date']):
+                raise ValueError('Cada ejecución incremental debe contener exactamente un corte SIS coherente')
+        row = publish(frame, valid, ['CODIGO_ANONIMIZADO', 'FECHA_CORTE'], roots['sis'], 'afiliados')
+        metrics.append(row)
+        parquet(spark.createDataFrame([row], ['tabla','entrada','silver','rechazadas','duplicadas']), roots['sis']+'/_control/conteos')
+    if do_mimic:
+        rows = []
+        for table, keys in KEYS.items():
+            frame, valid = clean_mimic(csv_strings(spark, sources['mimic'][table], ','), table)
+            rows.append(publish(frame, valid, keys, roots['mimic'], table))
+        metrics.extend(rows)
+        parquet(spark.createDataFrame(rows, ['tabla','entrada','silver','rechazadas','duplicadas']), roots['mimic']+'/_control/conteos')
+        parquet(reference_counts(spark, roots['mimic']), roots['mimic']+'/_control/referencias')
     return metrics
 
 

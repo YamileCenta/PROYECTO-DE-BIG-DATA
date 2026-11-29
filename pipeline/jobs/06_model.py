@@ -24,7 +24,7 @@ def metrics(pred):
 
 
 def run(spark, c):
-    root = c['gold']['mimic']
+    root = c.get('model_root') or c['gold']['mimic']
     df = (spark.read.parquet(c['silver']['mimic'] + '/admissions_modelo')
           .withColumn('male', (F.col('sexo_norm') == 'M').cast('double'))
           .withColumn('label', F.col('readmit30').cast('double'))

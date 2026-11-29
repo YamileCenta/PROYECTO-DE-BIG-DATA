@@ -13,7 +13,12 @@ def run(spark, c):
               .withColumn('sin_ref_mimic', F.col('n_indice').isNull().cast('int')))
     root = c['gold']['sis']
     parquet(joined, root + '/afiliados_enriquecidos')
-    parquet(hospital_summary(joined, ['FECHA_CORTE','DEPARTAMENTO']), root + '/indicadores_departamento')
+    summary = hospital_summary(joined, ['FECHA_CORTE','DEPARTAMENTO'])
+    parquet(summary, root + '/indicadores_departamento')
+    if c.get('incremental'):
+        # Exportación separada para Glue: exclusivamente agregados SIS, sin perfiles MIMIC.
+        cols = ['DEPARTAMENTO','total_registros','con_dato_hosp','registros_hospitalizados','sin_dato_hosp','tasa_hospitalizacion']
+        parquet(summary.select(*[F.col(n).alias(n.lower()) for n in cols]), root+'/publicacion/indicadores_departamento')
 
 
 if __name__ == '__main__':
