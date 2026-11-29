@@ -1,0 +1,17 @@
+{
+  "region": "us-east-2",
+  "aws_profile": null,
+  "expected_account_id": "000000000000",
+  "sis_delimiter": ";",
+  "sis_s3_uri": "s3://sis-mimic-bigdata-sis-unique/bronze/sis/afiliados.csv",
+  "mimic_s3_uris": {
+    "patients": "s3://sis-mimic-bigdata-mimic-unique/bronze/mimic/hosp/patients.csv.gz",
+    "admissions": "s3://sis-mimic-bigdata-mimic-unique/bronze/mimic/hosp/admissions.csv.gz",
+    "diagnoses_icd": "s3://sis-mimic-bigdata-mimic-unique/bronze/mimic/hosp/diagnoses_icd.csv.gz",
+    "d_icd_diagnoses": "s3://sis-mimic-bigdata-mimic-unique/bronze/mimic/hosp/d_icd_diagnoses.csv.gz",
+    "labevents": "s3://sis-mimic-bigdata-mimic-unique/bronze/mimic/hosp/labevents.csv.gz",
+    "d_labitems": "s3://sis-mimic-bigdata-mimic-unique/bronze/mimic/d_labitems.csv.gz"
+  },
+  "max_emr_runtime_minutes": 120,
+  "sis_cut_date": "2023-03-31"
+}

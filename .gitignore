@@ -1,0 +1,38 @@
+# Datos locales: conservar únicamente carpetas y documentación
+/data/**
+!/data/README.md
+!/data/sis/
+!/data/mimic/
+!/data/sis/.gitkeep
+!/data/mimic/.gitkeep
+*.zip
+*.csv
+*.csv.gz
+*.parquet
+# Configuración privada y credenciales
+/config/pipeline.json
+.env
+.env.*
+.aws/
+credentials
+# Terraform (conservar .terraform.lock.hcl)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+crash.log
+# Python y resultados
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+/resultados/
+/results/
+/logs/
+/reports/
+/models/
+/temp/

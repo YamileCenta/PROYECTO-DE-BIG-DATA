@@ -22,296 +22,56 @@ Desarrollar una solución de Big Data y analítica que permita estimar el riesgo
 
 ## Arquitectura
 
-La solución utiliza una arquitectura **On-premise** basada en:
+La implementación reproducible presente en el repositorio usa una arquitectura AWS bajo demanda:
 
-- HDFS
-- YARN
-- Apache Spark / PySpark
-- Spark SQL
-- JupyterLab
-- Apache Parquet
-- Git / GitHub
+- Terraform para VPC, buckets privados S3, IAM, EMR, Glue y Athena.
+- PySpark en EMR para las etapas Silver, perfiles, Gold, calidad, EDA y modelo.
+- Parquet/Snappy en S3 y catálogo Glue; Athena consulta los agregados.
+- QuickSight se configura en `iac/quicksight/` después de que exista la tabla Gold.
+- `run_local.py --demo` permite probar el pipeline con datos sintéticos, sin AWS.
+
+La arquitectura on-premise HDFS/YARN descrita en documentación académica previa no corresponde a los ejecutables actuales de este repositorio.
 
 <img width="1600" height="549" alt="WhatsApp Image 2026-10-11 at 11 06 25 PM" src="https://github.com/user-attachments/assets/17478578-55bc-4aa1-bbc9-1592873879a7" />
 
 El flujo general implementado es:
 
 ```text
-Fuentes
-   │
-   ├── SIS
-   │   └── afiliados.csv
-   │
-   └── MIMIC-IV v3.1
-       └── hosp/*.csv.gz
+GitHub Actions (manual + OIDC)
+          │
+          ├── Terraform: VPC, S3, EMR, Glue, Athena
+          ├── Fuentes privadas SIS + MIMIC (S3 Bronze)
           │
           ▼
-      Ingesta Batch
+EMR / PySpark: Silver → perfiles MIMIC → Gold → calidad → EDA/modelo
           │
-          ▼
-     Raw / Bronze
-          │
-          ▼
-   Procesamiento PySpark
-          │
-          ▼
-   Processed / Silver
-       Parquet
-          │
-          ▼
- Homologación de variables
-          │
-          ▼
- LEFT JOIN SIS + MIMIC
-          │
-          ▼
- Consumption / Gold
-          │
-          ▼
- Analítica y modelado
+          ├── Parquet/Snappy en S3 Silver y Gold
+          ├── Glue: tabla agregada indicadores_departamento
+          └── Athena Direct Query → QuickSight
+                    │
+                    └── solo agregados SIS por corte y departamento
 ```
 
 ---
 
-# Pipeline de Big Data
+# Pipeline de Big Data implementado
 
-## 1. Ingesta Batch — Raw / Bronze
+Las ejecuciones AWS son versionadas por `run_id`; los datos se escriben en buckets privados S3 bajo `silver/runs/<run_id>/` y `gold/runs/<run_id>/`. Las seis fuentes MIMIC del módulo `hosp` son `patients`, `admissions`, `diagnoses_icd`, `d_icd_diagnoses`, `labevents` y `d_labitems`; ICU no se carga. En el workflow, los datos deben estar preubicados en S3. En ejecución local AWS, `pipeline/aws_ops.py` también permite cargar entradas locales de forma selectiva.
 
-Los archivos originales se cargan en HDFS sin modificar su estructura.
+La secuencia la ejecuta `main.py` en EMR:
 
-### Fuente SIS
+1. `01_silver.py`: valida/limpia SIS y MIMIC, conserva columnas originales para auditoría y escribe Parquet/Snappy, rechazos y conteos de control.
+2. `02_profiles.py`: determina admisiones elegibles y reingreso a 30 días dentro de MIMIC; solo publica perfiles con al menos 30 pacientes.
+3. `03_gold.py`: une SIS con los perfiles MIMIC por grupo de edad y sexo normalizados; escribe afiliados enriquecidos e indicadores agregados SIS por corte y departamento.
+4. `04_quality.py`: verifica conciliación de filas, claves, métricas y cobertura; falla la ejecución si encuentra errores.
+5. `05_eda.py` y `06_model.py`: producen estadísticas exploratorias, evaluaciones y modelos/predicciones dentro de las rutas analíticas MIMIC.
 
-```text
-Afiliados activos con DM
-→ afiliados.csv
-```
-
-### Fuente MIMIC-IV
-
-Se utilizan tablas seleccionadas del módulo hospitalario `hosp`.
-
-Entre las tablas consideradas se encuentran:
-
-- `patients`
-- `admissions`
-- `diagnoses_icd`
-- `d_icd_diagnoses`
-- `labevents`
-- `d_labitems`
-
-El módulo `icu` no forma parte del alcance implementado.
-
-La carga a HDFS se realiza mediante:
-
-```bash
-hdfs dfs -put archivo /ruta/hdfs/
-```
-
-Ejemplo:
-
-```bash
-hdfs dfs -mkdir -p /bigdata-diabetes/raw/sis/afiliados
-hdfs dfs -mkdir -p /bigdata-diabetes/raw/mimic/hosp
-```
-
-La estructura base es:
-
-```text
-/bigdata-diabetes/
-│
-├── raw/
-│   ├── sis/
-│   │   └── afiliados/
-│   │
-│   └── mimic/
-│       └── hosp/
-│
-├── silver/
-│   ├── sis/
-│   └── mimic/
-│
-└── gold/
-```
-
----
-
-## 2. Procesamiento y limpieza — Silver
-
-Los datos almacenados en Raw son procesados mediante **PySpark**.
-
-Las principales operaciones realizadas son:
-
-- verificación del esquema;
-- corrección de tipos;
-- tratamiento de valores nulos;
-- identificación de duplicados;
-- validación de rangos;
-- normalización de variables categóricas;
-- transformación de fechas;
-- construcción de variables derivadas;
-- homologación de variables entre SIS y MIMIC-IV.
-
-### Variables derivadas principales
-
-Entre las características construidas se encuentran:
-
-```text
-grupo_edad
-sexo_norm
-tipo_dm_cod
-valor_neto_atipico
-valor_neto_log1p
-```
-
-Los grupos de edad utilizados son:
-
-```text
-<18
-18-44
-45-64
-65+
-```
-
-La variable sexo se homologa entre ambas fuentes:
-
-```text
-MASCULINO → M
-FEMENINO  → F
-```
-
-Los resultados procesados son almacenados en formato:
-
-```text
-Apache Parquet + compresión SNAPPY
-```
-
-en la zona:
-
-```text
-/bigdata-diabetes/silver/
-```
-
----
-
-## 3. Cálculo del reingreso en MIMIC-IV
-
-El reingreso se calcula utilizando las hospitalizaciones de MIMIC-IV.
-
-Se ordenan las admisiones de cada paciente mediante:
-
-```text
-subject_id
-admittime
-dischtime
-```
-
-Se considera reingreso cuando existe una nueva admisión del mismo paciente dentro de los **30 días posteriores al alta**.
-
-La lógica general es:
-
-```text
-Hospitalización actual
-        │
-        ▼
-     dischtime
-        │
-        ▼
- siguiente admisión
-        │
-        ▼
-diferencia <= 30 días
-        │
-        ▼
-   reingreso = 1
-```
-
-La tasa de reingreso se calcula únicamente sobre hospitalizaciones elegibles.
-
----
-
-## 4. Integración SIS – MIMIC-IV
-
-SIS y MIMIC-IV no comparten pacientes ni identificadores.
-
-Por esta razón, no se realiza una unión mediante:
-
-```text
-CODIGO_ANONIMIZADO = subject_id
-```
-
-La integración se realiza mediante perfiles agregados.
-
-Actualmente se utilizan:
-
-```text
-grupo_edad
-sexo_norm
-```
-
-MIMIC-IV se agrupa para obtener métricas como:
-
-```text
-pacientes_unicos
-ingresos
-tasa_reingreso_30d
-```
-
-Se exige un mínimo de **30 pacientes MIMIC-IV por perfil** para considerar válida la métrica de referencia.
-
-La integración se encuentra implementada en:
-```text
-scripts/integracion/
-```
-
-Posteriormente se realiza:
-```text
-SIS
-LEFT JOIN
-Métricas agregadas MIMIC
-```
-
-utilizando:
-```text
-grupo_edad + sexo_norm
-```
-
-Los afiliados SIS que no cuentan con un perfil equivalente en MIMIC-IV permanecen en el conjunto.
-No se asignan valores clínicos artificiales.
-Se utiliza la variable:
-```text
-sin_ref_mimic
-```
-para identificar estos casos.
-
----
-
-## 5. Zona Gold / Consumption
-
-La zona Gold está destinada a conjuntos preparados para:
-
-- análisis exploratorio;
-- indicadores;
-- modelado predictivo;
-- visualización;
-- consumo analítico.
-
-Ruta:
-
-```text
-/bigdata-diabetes/gold/
-```
-
-Entre los productos analíticos se consideran:
-
-```text
-metricas_perfil_mimic
-afiliados_enriquecidos
-dataset_modelado
-indicadores_riesgo
-```
+Al finalizar, `main.py` registra en Glue únicamente `sis_gold.indicadores_departamento`. El módulo aislado `iac/quicksight/` crea un dataset Athena Direct Query y un dashboard a partir de esa tabla agregada; no otorga a QuickSight acceso al bucket MIMIC ni al conjunto individual SIS.
 
 ---
 # Modelo base
+
+Los valores de esta sección son resultados de una ejecución académica anterior; no son una garantía de la ejecución actual ni una salida verificada por CI.
 
 Se implementó una Regresión Logística mediante Spark ML como línea base
 técnica para el problema de clasificación.
@@ -335,6 +95,8 @@ Estos resultados se utilizarán como línea base técnica para evaluar posterior
 
 # Optimización del rendimiento
 
+Las cifras siguientes corresponden a mediciones históricas; los scripts de benchmark descritos anteriormente no están incluidos en el repositorio actual.
+
 Se evaluó el uso de **Broadcast Join** para la integración entre el padrón SIS y la tabla agregada de perfiles MIMIC-IV.
 
 La tabla MIMIC agregada es considerablemente menor que el conjunto principal SIS, por lo que puede distribuirse entre los ejecutores evitando un shuffle completo.
@@ -356,7 +118,7 @@ df.explain("formatted")
 
 # Prueba de escalabilidad
 
-La prueba se realizó exclusivamente para evaluar rendimiento.
+Los resultados de esta sección son históricos y no se reproducen con los workflows actuales. La prueba se realizó exclusivamente para evaluar rendimiento.
 
 Los registros replicados **no se utilizan en el análisis exploratorio ni en el modelo predictivo**.
 
@@ -383,12 +145,6 @@ Como prueba complementaria se evaluó el comportamiento incremental sobre `labev
 
 El escenario 8x fue el primero en presentar spill significativo y uso máximo de CPU, evidenciando una degradación del rendimiento.
 
-Los scripts relacionados con estas pruebas se encuentran en:
-
-```text
-scripts/benchmark/
-```
-
 ---
 
 # Línea base del negocio
@@ -413,173 +169,56 @@ La tasa de hospitalización de **1.52 %** constituye la línea base principal de
 
 # Requisitos del entorno
 
-El proyecto fue desarrollado utilizando:
+CI usa Python, Java y Terraform en versiones fijadas en el workflow:
 
 ```text
-Debian 12
-Hadoop 3.3.6
-HDFS
-YARN
-Apache Spark / PySpark 3.5.1
-JupyterLab 4.6.3
-Python 3
-Apache Parquet
-Git / GitHub
+GitHub Actions: ubuntu-latest
+Python 3.11
+Java 17 (Temurin)
+Terraform 1.10.5
 ```
+
+Para ejecución local, instala las dependencias de `requirements.txt` y `requirements-local.txt`. La ejecución AWS requiere credenciales autorizadas, Terraform y permisos para los servicios indicados en la sección de automatización; EMR ejecuta el procesamiento Spark.
 
 ---
 
-# Ejecución del proyecto
+# Automatización con GitHub Actions
 
-## 1. Iniciar Hadoop
+Los workflows están en `.github/workflows/`:
 
-Verificar los procesos:
+- `ci.yml`: ejecuta las pruebas con datos sintéticos y valida/formatea ambos módulos Terraform. No accede a AWS ni requiere los datasets reales.
+- `aws-bootstrap.yml`: aprovisiona manualmente la infraestructura persistente (S3, red, IAM, Glue y Athena), sin iniciar EMR.
+- `aws-pipeline.yml`: solo manual (`workflow_dispatch`), ejecuta las fuentes CSV/CSV.GZ directamente desde S3 con EMR, registra la tabla agregada en Glue y publica un dashboard QuickSight en modo Direct Query. No descarga datasets ni los adjunta a artefactos de GitHub.
 
-```bash
-jps
-```
+## Preparación única para el workflow AWS
 
-Según la configuración utilizada deben encontrarse activos:
+1. Cree fuera de Terraform un bucket de estado dedicado en `us-east-2`, con versionado, cifrado y bloqueo de acceso público. No use ninguno de los buckets de datos. El workflow valida estos controles y utiliza locking S3 (`use_lockfile`).
+2. Configure un proveedor OIDC de GitHub en AWS y un rol IAM de despliegue. Limite la relación de confianza a `repo:YamileCenta/PROYECTO-DE-BIG-DATA:environment:aws-production`, con audiencia `sts.amazonaws.com`; no configure claves IAM persistentes en GitHub.
+3. En GitHub, cree el environment `aws-production`, configure revisores requeridos y limite sus ramas de despliegue a la rama protegida que usan. El environment protege cada ejecución manual; los consentimientos del workflow también deben marcarse explícitamente.
+4. Configure las siguientes **variables de repositorio** (no son credenciales):
 
-```text
-NameNode
-DataNode
-ResourceManager
-NodeManager
-```
+   `AWS_REGION` (`us-east-2`), `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN`, `TF_STATE_BUCKET`, `AWS_BUCKET_SUFFIX`, `PROJECT_NAME`, `QUICKSIGHT_PRINCIPAL_ARN`, `SIS_DELIMITER` (`,`, `;`, `|` o tabulador), `SIS_S3_URI` y `MIMIC_PATIENTS_S3_URI`, `MIMIC_ADMISSIONS_S3_URI`, `MIMIC_DIAGNOSES_ICD_S3_URI`, `MIMIC_D_ICD_DIAGNOSES_S3_URI`, `MIMIC_LABEVENTS_S3_URI`, `MIMIC_D_LABITEMS_S3_URI`.
 
----
+   En una cuenta nueva, ejecute primero `aws-bootstrap.yml` y cargue luego los archivos autorizados a los buckets que imprima Terraform. Los URI deben apuntar a objetos CSV/CSV.GZ de esos buckets: SIS al bucket SIS, y las seis tablas MIMIC al bucket MIMIC. Los nombres se derivan de `PROJECT_NAME` y `AWS_BUCKET_SUFFIX`. El acceso MIMIC debe estar autorizado para esta cuenta, región, rol y modalidad de procesamiento. Si la infraestructura ya existe, migre su estado Terraform antes de usar Actions.
+5. Active previamente una suscripción QuickSight en la región y configure `QUICKSIGHT_PRINCIPAL_ARN` con el ARN de un usuario o grupo existente que deba ver el dashboard. QuickSight consume únicamente la tabla agregada `sis_gold.indicadores_departamento`; nunca se expone el dataset individual SIS ni las tablas MIMIC.
 
-## 2. Verificar HDFS
+El estado Terraform se almacena en dos claves del bucket de estado (`sis-mimic/terraform.tfstate` y `sis-mimic/quicksight.tfstate`). La primera ejecución de `aws-bootstrap.yml` crea la infraestructura base si aún no existe; no crea EMR ni NAT. No borrar manualmente esos objetos de estado. El rol OIDC necesita permisos revisados para Terraform (VPC, S3, IAM/PassRole, EMR, Glue, Athena y QuickSight) y el estado; no le asignes acceso de administrador global.
 
-```bash
-hdfs dfs -ls /
-```
+El workflow genera EMR y NAT temporalmente; el código intenta retirar esos recursos al terminar, pero no impone un límite monetario. S3, Athena, EMR, NAT y QuickSight pueden generar cargos. No hay ejecución programada: el disparo manual y la aprobación son intencionales.
 
-Luego:
+Si ya se desplegó infraestructura con estado Terraform local, migra primero ese estado al backend S3 desde el equipo donde está `iac/terraform.tfstate` (`terraform -chdir=iac init -migrate-state` con la configuración del backend). No ejecutes el workflow con un estado remoto vacío frente a recursos existentes, porque Terraform podría intentar recrearlos. La aprobación del environment ocurre antes de generar el plan y autoriza el flujo completo; Terraform muestra sus cambios en los logs y los aplica automáticamente. Por tanto, usa este workflow solo cuando sus variables y el alcance de cambios estén previamente revisados; no es una etapa de aprobación manual del plan generado.
 
-```bash
-hdfs dfs -ls -R /bigdata-diabetes
-```
+## Ejecución local
 
----
-
-## 3. Ejecutar el pipeline mediante scripts
-
-La implementación reproducible del pipeline se encuentra organizada en la carpeta `scripts/`.
-
-La secuencia recomendada de ejecución es la siguiente:
-
-### 3.1. Ingesta de datos
-
-Carga de la fuente principal SIS:
+Para una demostración reproducible sin credenciales ni datos clínicos:
 
 ```bash
-spark-submit scripts/ingesta/ingesta_sis.py
+python run_local.py --demo --output resultados
 ```
 
-Carga de las tablas seleccionadas de MIMIC-IV:
+Para usar datos reales localmente, configura los archivos excluidos por `.gitignore` a partir de `config/pipeline.example.json` y sigue `data/README.md`. Para despliegue AWS local, se requiere Terraform y el acceso AWS autorizado; el pipeline conserva confirmaciones interactivas.
 
-```bash
-spark-submit scripts/ingesta/ingesta_mimic.py
-```
-
-### 3.2. Procesamiento y limpieza
-
-Limpieza y transformación de MIMIC-IV:
-
-```bash
-spark-submit scripts/procesamiento/limpieza_sis.py
-```
-
-Limpieza y transformación de MIMIC-IV:
-```bash
-spark-submit scripts/procesamiento/limpieza_mimic.py
-```
-
-### 3.3. Control de calidad
-
-Aplicación de las reglas de calidad definidas para los datos procesados:
-```bash
-spark-submit scripts/calidad/calidad.py
-```
-
-### 3.4. Integración SIS – MIMIC-IV
-Construcción de perfiles agregados e integración analítica mediante LEFT JOIN:
-```bash
-spark-submit scripts/integracion/integracion_sis_mimic.py
-```
-
-### 3.5. Optimización del JOIN
-
-Evaluación del Standard Join frente al Broadcast Join:
-
-```bash
-spark-submit scripts/benchmark/join.py
-```
-
-3.6. Prueba de escalabilidad
-
-Ejecución de las pruebas de rendimiento y escalabilidad:
-
-```bash
-spark-submit scripts/benchmark/escalabilidad.py
-```
-
-El orden general del pipeline es:
-
-```text
-Ingesta SIS + MIMIC
-        │
-        ▼
-Procesamiento y limpieza
-        │
-        ▼
-Control de calidad
-        │
-        ▼
-Integración SIS–MIMIC
-        │
-        ▼
-Optimización del JOIN
-        │
-        ▼
-Prueba de escalabilidad
-```
-
-
-## 4. Ejecutar notebooks
-
-Los notebooks complementan la ejecución del pipeline y se utilizan principalmente para:
-
-- inspección de datos;
-- validación de resultados;
-- análisis exploratorio;
-- visualizaciones;
-- modelado.
-
-Para iniciar JupyterLab:
-
-```bash
-jupyter lab
-```
-
-Orden recomendado:
-
-```text
-notebooks/
-├── 01_ingesta.ipynb
-├── 02_limpieza_sis.ipynb
-├── 03_limpieza_mimic.ipynb
-├── 04_integracion.ipynb
-├── 05_calidad.ipynb
-├── 06_optimizacion.ipynb
-├── 07_escalabilidad.ipynb
-├── 08_eda.ipynb
-└── 09_modelo_base.ipynb
-```
-
-Los **scripts** contienen las etapas reproducibles del pipeline, mientras que los **notebooks** permiten inspeccionar, validar, analizar y documentar los resultados obtenidos.
+> Las instrucciones y evidencias HDFS/YARN de versiones académicas anteriores no son comandos válidos para la implementación AWS actual. Los puntos de entrada vigentes son `main.py`, `run_local.py`, `pipeline/`, `tests/` e `iac/`.
 
 ---
 
@@ -588,38 +227,17 @@ Los **scripts** contienen las etapas reproducibles del pipeline, mientras que lo
 ```text
 PROYECTO-DE-BIG-DATA/
 │
-├── README.md
-├── .gitignore
-│
-├── notebooks/
-│   ├── 01_ingesta.ipynb
-│   ├── 02_limpieza_sis.ipynb
-│   ├── 03_limpieza_mimic.ipynb
-│   ├── 04_integracion.ipynb
-│   ├── 05_calidad.ipynb
-│   ├── 06_optimizacion.ipynb
-│   ├── 07_escalabilidad.ipynb
-│   ├── 08_eda.ipynb
-│   └── 09_modelo_base.ipynb
-│
-├── scripts/
-│   ├── benchmark/
-│   ├── calidad/
-│   ├── ingesta/
-│   ├── integracion/
-│   └── procesamiento/
-│
-├── docs/
-│   ├── arquitectura/
-│   │   └── arquitectura_final.png
-│   │
-│   └── evidencias/
-│       ├── evidencia_hdfs/
-│       ├── evidencia_optimizacion/
-│       ├── evidencia_escalabilidad/
-│       └── evidencia_modelo/
-│
-└── sample_data/
+├── .github/workflows/  # CI, bootstrap AWS y pipeline AWS
+├── artifacts/          # salidas generadas localmente; no incluir datos sensibles
+├── config/             # ejemplos de configuración local y S3
+├── data/               # instrucciones y rutas locales excluidas de Git
+├── examples/           # entradas pequeñas sintéticas
+├── iac/                # Terraform para AWS y módulo QuickSight
+├── pipeline/           # configuración, procesamiento y operaciones AWS
+├── tests/              # pruebas unitarias y de configuración
+├── main.py             # orquestación AWS
+├── run_local.py        # modo local/demo
+└── README.md
 ```
 
 ---
@@ -655,39 +273,9 @@ El usuario debe obtenerlos directamente desde PhysioNet y cumplir con las condic
 
 ---
 
-# Documentación y evidencias
+# Documentación y resultados
 
-## Arquitectura
-
-La carpeta:
-
-```text
-docs/arquitectura/
-```
-
-contiene el diagrama correspondiente a la arquitectura final implementada en el proyecto.
-
----
-
-## Evidencias
-
-La carpeta:
-
-```text
-docs/evidencias/
-```
-
-contiene evidencias de las principales etapas ejecutadas, entre ellas:
-
-- estructura de las zonas HDFS;
-- escritura de datos en Silver y Gold;
-- ejecución del pipeline;
-- comparación Standard Join vs Broadcast Join;
-- prueba de escalabilidad;
-- resultados del análisis exploratorio;
-- resultados del modelo base.
-
-Estas evidencias complementan los scripts y notebooks del repositorio.
+La configuración de despliegue se describe en `iac/README.md`; la preparación y ubicación de datos, en `data/README.md`. Los workflows se encuentran en `.github/workflows/`. Las salidas locales se escriben en `artifacts/`; no publiques allí datos personales ni archivos MIMIC-IV.
 
 ---
 
@@ -697,7 +285,7 @@ Estas evidencias complementan los scripts y notebooks del repositorio.
 - La integración SIS–MIMIC se realiza mediante perfiles agregados y no mediante identidad individual.
 - El entorno utilizado corresponde a máquinas virtuales académicas y no a infraestructura oficial del SIS.
 - El módulo ICU de MIMIC-IV no forma parte del alcance implementado.
-- Los escenarios 10x y 100x del pipeline completo no fueron materializados debido a restricciones de almacenamiento de la máquina virtual.
+- En las pruebas académicas anteriores, los escenarios 10x y 100x no se materializaron por límites de almacenamiento; esto no describe una limitación medida de EMR/AWS.
 - Los resultados tienen fines académicos y de apoyo analítico; no constituyen diagnóstico ni recomendación médica.
 
 ---
