@@ -51,3 +51,8 @@ variable "allowed_mimic_principal_arns" {
   type        = list(string)
   default     = []
 }
+
+variable "expected_account_id" {
+  type    = string
+  default = ""
+}
