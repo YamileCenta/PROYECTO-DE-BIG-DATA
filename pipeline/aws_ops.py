@@ -37,16 +37,15 @@ def terraform_apply(iac, emr, approval, allow_emr_destroy=False, automatic_clean
         print(f'Terraform: {len(creates)} creaciones, {len(deletes)} eliminaciones; EMR={emr}')
         for a in creates: print('  +', a)
         for a in deletes: print('  -', a)
-        if deletes:
-            if not allow_emr_destroy:
-                raise RuntimeError('Plan contiene eliminaciones: cancelado para proteger infraestructura existente')
-            # Solo se admite borrar el clúster temporal y su infraestructura de salida a internet.
-            allowed = ('aws_emr_cluster.spark', 'aws_nat_gateway.emr', 'aws_eip.nat',
-                       'aws_route.private_outbound', 'aws_route_table.public',
-                       'aws_route_table_association.public', 'aws_subnet.public',
-                       'aws_internet_gateway.emr', 'aws_security_group.emr_service_access')
-            if emr or any(not a.startswith(allowed) for a in deletes):
-                raise RuntimeError('Plan propone borrar recursos no permitidos; revisar manualmente')
+        allowed = ('aws_emr_cluster.spark', 'aws_nat_gateway.emr', 'aws_eip.nat',
+                   'aws_route.private_outbound', 'aws_route_table.public',
+                   'aws_route_table_association.public', 'aws_subnet.public',
+                   'aws_internet_gateway.emr', 'aws_security_group.emr_service_access')
+        mutating = [r['address'] for r in changes if any(x in r['change']['actions'] for x in ('create','update','delete'))]
+        if any(not (a in allowed or a.split('[')[0] in allowed) for a in mutating):
+            raise RuntimeError('Plan modifica infraestructura persistente; ejecuta bootstrap separado')
+        if deletes and (emr or not allow_emr_destroy):
+            raise RuntimeError('Plan contiene eliminaciones no permitidas')
         if allow_emr_destroy and creates:
             raise RuntimeError('Cleanup propone crear recursos; revisar manualmente')
         if creates or deletes or any(r['change']['actions'] != ['no-op'] for r in changes):
@@ -154,7 +153,7 @@ def validate_bucket_protection(s3, bucket):
         raise RuntimeError('MIMIC: bucket sin cifrado predeterminado')
     print('MIMIC: controles mínimos S3 (cifrado y bloqueo público) verificados; IAM pendiente de revisión humana')
 
-def submit_steps(emr, cluster_id, artifact_bucket, run_id, names, deadline=None):
+def submit_steps(emr, cluster_id, artifact_bucket, run_id, names, deadline=None, on_progress=None):
     steps = []
     for name in names:
         steps.append({'Name': f'{run_id}-{name}', 'ActionOnFailure': 'CONTINUE',
@@ -165,6 +164,8 @@ def submit_steps(emr, cluster_id, artifact_bucket, run_id, names, deadline=None)
                 '--config', f's3://{artifact_bucket}/configs/{run_id}.json']}})
     # Un step por vez: permite detener la secuencia en cuanto falle.
     for step in steps:
+        if on_progress:
+            on_progress(step['Name'], 'RUNNING')
         response = emr.add_job_flow_steps(JobFlowId=cluster_id, Steps=[step])
         step_id = response['StepIds'][0]
         print('EMR step:', step['Name'], step_id)
@@ -175,5 +176,7 @@ def submit_steps(emr, cluster_id, artifact_bucket, run_id, names, deadline=None)
             if state['State'] in ('COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED'):
                 if state['State'] != 'COMPLETED':
                     raise RuntimeError(f'Step {step["Name"]} falló: {state}')
+                if on_progress:
+                    on_progress(step['Name'], 'COMPLETED')
                 break
             time.sleep(20)
